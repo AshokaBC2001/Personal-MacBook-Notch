@@ -15,6 +15,13 @@ final class NowPlayingService: ObservableObject {
     @Published private(set) var accentColor: Color = .white
     @Published private(set) var sourceIcon: NSImage?
 
+    /// Repeat settings, numbered the way macOS does.
+    enum RepeatMode: Int { case off = 1, one = 2, all = 3 }
+
+    /// Nil when the current player doesn't offer the control.
+    @Published private(set) var isShuffling: Bool?
+    @Published private(set) var repeatMode: RepeatMode?
+
     /// Elapsed time is reported as an anchor; the UI extrapolates from it.
     @Published private(set) var elapsedAnchor: Double = 0
     @Published private(set) var anchorDate = Date.now
@@ -28,7 +35,7 @@ final class NowPlayingService: ObservableObject {
     private var process: Process?
     private var input: FileHandle?
     private var restarts = 0
-    private var stopping = false
+    private var startedAt = Date.now
 
     // MARK: - Lifecycle
 
@@ -60,7 +67,10 @@ final class NowPlayingService: ObservableObject {
             }
         }
         stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-            reader.consume(handle.availableData)
+            let chunk = handle.availableData
+            // Empty means the helper exited; without this the handler would
+            // be called again and again, using a full CPU core.
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { reader.consume(chunk) }
         }
 
         proc.terminationHandler = { [weak self] _ in
@@ -72,6 +82,7 @@ final class NowPlayingService: ObservableObject {
         do {
             try proc.run()
             process = proc
+            startedAt = .now
             input = stdinPipe.fileHandleForWriting
         } catch {
             process = nil
@@ -81,11 +92,30 @@ final class NowPlayingService: ObservableObject {
     private func helperExited() {
         process = nil
         input = nil
-        guard !stopping, restarts < 5 else { return }
+        clearTrack()
+        // Give up only if it keeps failing right after starting.
+        if Date.now.timeIntervalSince(startedAt) > 60 { restarts = 0 }
+        guard restarts < 5 else { return }
         restarts += 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
             MainActor.assumeIsolated { self?.start() }
         }
+    }
+
+    private func clearTrack() {
+        title = ""
+        artist = ""
+        album = ""
+        duration = 0
+        elapsedAnchor = 0
+        isPlaying = false
+        isShuffling = nil
+        repeatMode = nil
+        artwork = nil
+        accentColor = .white
+        sourceIcon = nil
+        sourceBundleID = nil
+        trackKey = ""
     }
 
     // MARK: - Controls
@@ -99,6 +129,24 @@ final class NowPlayingService: ObservableObject {
 
     func next() { send("next") }
     func previous() { send("prev") }
+
+    func toggleShuffle() {
+        guard let isShuffling else { return }
+        send("shuffle \(isShuffling ? 1 : 3)") // 1 is off, 3 shuffles songs.
+        self.isShuffling = !isShuffling
+    }
+
+    /// Off, then the whole list, then the current song.
+    func cycleRepeat() {
+        guard let repeatMode else { return }
+        let next: RepeatMode = switch repeatMode {
+        case .off: .all
+        case .all: .one
+        case .one: .off
+        }
+        send("repeat \(next.rawValue)")
+        self.repeatMode = next
+    }
 
     func seek(to seconds: Double) {
         let target = min(max(seconds, 0), duration)
@@ -133,7 +181,14 @@ final class NowPlayingService: ObservableObject {
 
     private func apply(_ line: Data) {
         guard let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
-        restarts = 0
+
+        if json["modes"] != nil {
+            let shuffling = (json["shuffle"] as? Int).map { $0 > 1 }
+            if isShuffling != shuffling { isShuffling = shuffling }
+            let mode = (json["repeat"] as? Int).map { RepeatMode(rawValue: $0) ?? .off }
+            if repeatMode != mode { repeatMode = mode }
+            return
+        }
 
         let newTitle = json["title"] as? String ?? ""
         if title != newTitle { title = newTitle }

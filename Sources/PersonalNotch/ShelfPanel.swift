@@ -25,23 +25,24 @@ struct ShelfPanel: View {
                 .animation(.smooth(duration: 0.2), value: isDropTargeted)
             }
             .scrollIndicators(.never)
-            .onAppear { store.pruneMissing() }
+            .fadesOverflow(.horizontal)
+            .onAppear { store.refreshLocations() }
         }
     }
 
     private var dropZone: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = PanelInsetShape()
         return VStack(spacing: 6) {
             Image(systemName: isDropTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
                 .font(.system(size: 22, weight: .light))
-                .foregroundStyle(isDropTargeted ? .primary : .tertiary)
+                .foregroundStyle(isDropTargeted ? .bright : .faint)
                 .contentTransition(.symbolEffect(.replace))
             Text(isDropTargeted ? "Release to add" : "Drop files here")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(isDropTargeted ? .primary : .secondary)
-            Text("Drag them out again whenever you need them")
+                .foregroundStyle(isDropTargeted ? .bright : .dim)
+            Text("New screenshots show up here too. Drag anything out when you need it.")
                 .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.faint)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(shape.fill(.white.opacity(isDropTargeted ? 0.08 : 0.03)))
@@ -51,13 +52,14 @@ struct ShelfPanel: View {
                 style: StrokeStyle(lineWidth: 1.2, dash: [5, 4])
             )
         )
+        .padding(.bottom, -4) // The same 14 pt gap below as at the sides.
         .animation(.easeOut(duration: 0.15), value: isDropTargeted)
     }
 
     private var addCard: some View {
         RoundedRectangle(cornerRadius: 14, style: .continuous)
             .strokeBorder(.white.opacity(0.5), style: StrokeStyle(lineWidth: 1.2, dash: [5, 4]))
-            .overlay(Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(.secondary))
+            .overlay(Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(.dim))
             .frame(width: 92)
             .frame(maxHeight: .infinity)
     }
@@ -98,13 +100,15 @@ struct ShelfCard: View {
             }
         }
         .contentShape(shape)
+        .onAppear { store.loadThumbnail(for: item.url) }
+        .onChange(of: item.url) { _, url in store.loadThumbnail(for: url) }
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.15)) { isHovering = hovering }
         }
         .onTapGesture(count: 2) { store.open(item) }
         .onDrag {
             onDragOut()
-            return NSItemProvider(contentsOf: item.url) ?? NSItemProvider()
+            return NSItemProvider(contentsOf: item.url) ?? NSItemProvider(object: item.url as NSURL)
         }
         .contextMenu {
             Button("Open") { store.open(item) }
@@ -114,6 +118,6 @@ struct ShelfCard: View {
             Divider()
             Button("Remove from Shelf") { store.remove(item) }
         }
-        .help("\(item.url.path)\nDouble-click to open · drag to move it out")
+        .help("\(item.url.path)\nDouble-click to open · drag into any app or folder")
     }
 }

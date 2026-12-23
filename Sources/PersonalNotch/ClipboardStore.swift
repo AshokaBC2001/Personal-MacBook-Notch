@@ -26,6 +26,8 @@ struct ClipboardItem: Identifiable, Equatable {
 final class ClipboardStore: ObservableObject {
     static let maxItems = 10
     static let lifetime: TimeInterval = 30 * 60
+    /// Longer copies are skipped, so a huge one can't sit in memory.
+    static let maxLength = 1_000_000
 
     @Published private(set) var items: [ClipboardItem] = [] {
         didSet { scheduleNextExpiry() }
@@ -68,6 +70,13 @@ final class ClipboardStore: ObservableObject {
         poll.tolerance = 0.25
         RunLoop.main.add(poll, forMode: .common)
         pollTimer = poll
+
+        // Timers stand still while the Mac sleeps, so catch up on waking.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.removeExpired() }
+        }
     }
 
     /// One timer, set for the moment the oldest unpinned item expires —
@@ -97,6 +106,7 @@ final class ClipboardStore: ObservableObject {
         guard types.isDisjoint(with: Self.ignoredTypes) else { return }
 
         guard let text = pasteboard.string(forType: .string),
+              text.utf8.count <= Self.maxLength,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
 
@@ -129,6 +139,8 @@ final class ClipboardStore: ObservableObject {
         }
         if items.contains(where: isExpired) {
             items.removeAll(where: isExpired)
+        } else {
+            scheduleNextExpiry()
         }
     }
 

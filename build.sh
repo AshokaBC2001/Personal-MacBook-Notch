@@ -33,12 +33,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>PersonalNotch</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.6.1</string>
+    <key>CFBundleVersion</key><string>13</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSCalendarsFullAccessUsageDescription</key><string>Personal Notch shows your upcoming events in the notch.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>Personal Notch adds your new screenshots to the Shelf.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>Personal Notch adds your new screenshots to the Shelf.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Personal Notch adds your new screenshots to the Shelf.</string>
     <key>NSCalendarsUsageDescription</key><string>Personal Notch shows your upcoming events in the notch.</string>
 </dict>
 </plist>

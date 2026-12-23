@@ -18,7 +18,13 @@ typedef void (*RegisterFn)(dispatch_queue_t);
 typedef Boolean (*SendCommandFn)(int, NSDictionary *);
 typedef void (*SetElapsedFn)(double);
 
-enum { kTogglePlayPause = 2, kNextTrack = 4, kPreviousTrack = 5 };
+typedef id (*GetLocalOriginFn)(void);
+typedef void (*GetCommandsFn)(id, dispatch_queue_t, void (^)(NSArray *));
+typedef int (*CommandNumberFn)(id);
+typedef Boolean (*CommandEnabledFn)(id);
+typedef id (*CopyCommandValueFn)(id, NSString *) NS_RETURNS_RETAINED;
+
+enum { kTogglePlayPause = 2, kNextTrack = 4, kPreviousTrack = 5, kSetRepeatMode = 25, kSetShuffleMode = 26 };
 
 static GetInfoFn getInfo;
 static GetIsPlayingFn getIsPlaying;
@@ -27,10 +33,16 @@ static ClientStringFn clientBundleID;
 static ClientStringFn clientParentBundleID;
 static SendCommandFn sendCommand;
 static SetElapsedFn setElapsed;
+static GetLocalOriginFn getLocalOrigin;
+static GetCommandsFn getCommands;
+static CommandNumberFn commandNumber;
+static CommandEnabledFn commandEnabled;
+static CopyCommandValueFn copyCommandValue;
 
 static NSString *lastTrackKey;
-static NSString *sentArtworkKey;
+static NSData *sentArtwork;
 static BOOL emitScheduled;
+static BOOL modesScheduled;
 static NSMutableData *inputBuffer;
 
 static NSString *asString(id v) { return [v isKindOfClass:NSString.class] ? v : nil; }
@@ -71,17 +83,18 @@ static void emitNow(void) {
                     out[@"timestamp"] = @([(NSDate *)timestamp timeIntervalSince1970]);
                 }
 
-                // Artwork is sent once per track, not on every update.
+                // Artwork is sent once per track, and again if it changes: players
+                // often report a new title first and its artwork a moment later.
                 NSString *key = [NSString stringWithFormat:@"%@\x1f%@\x1f%@", title ?: @"", artist ?: @"", album ?: @""];
                 if (![key isEqualToString:lastTrackKey]) {
                     lastTrackKey = key;
-                    sentArtworkKey = nil;
+                    sentArtwork = nil;
                 }
                 out[@"trackKey"] = key;
                 NSData *art = info[@"kMRMediaRemoteNowPlayingInfoArtworkData"];
-                if ([art isKindOfClass:NSData.class] && art.length > 0 && ![key isEqualToString:sentArtworkKey]) {
+                if ([art isKindOfClass:NSData.class] && art.length > 0 && ![art isEqualToData:sentArtwork]) {
                     out[@"artwork"] = [art base64EncodedStringWithOptions:0];
-                    sentArtworkKey = key;
+                    sentArtwork = art;
                 }
                 writeLine(out);
             };
@@ -100,6 +113,36 @@ static void emitNow(void) {
                 finish(nil);
             }
         });
+    });
+}
+
+// Shuffle and repeat, on a line of their own. A mode is left out when the
+// player doesn't let other apps change it (most websites).
+static void emitModes(void) {
+    if (!getLocalOrigin || !getCommands || !commandNumber || !commandEnabled || !copyCommandValue) return;
+    getCommands(getLocalOrigin(), dispatch_get_main_queue(), ^(NSArray *commands) {
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithObject:@YES forKey:@"modes"];
+        for (id command in commands) {
+            if (!commandEnabled(command)) continue;
+            int number = commandNumber(command);
+            if (number == kSetShuffleMode) {
+                NSNumber *mode = asNumber(copyCommandValue(command, @"kMRMediaRemoteCommandInfoShuffleMode"));
+                out[@"shuffle"] = mode ?: @1;
+            } else if (number == kSetRepeatMode) {
+                NSNumber *mode = asNumber(copyCommandValue(command, @"kMRMediaRemoteCommandInfoRepeatMode"));
+                out[@"repeat"] = mode ?: @1;
+            }
+        }
+        writeLine(out);
+    });
+}
+
+static void scheduleModes(double delay) {
+    if (modesScheduled) return;
+    modesScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        modesScheduled = NO;
+        emitModes();
     });
 }
 
@@ -122,6 +165,12 @@ static void handleCommand(NSString *line) {
     } else if ([line hasPrefix:@"seek "] && setElapsed) {
         setElapsed([[line substringFromIndex:5] doubleValue]);
         scheduleEmit(0.3);
+    } else if ([line hasPrefix:@"shuffle "]) {
+        sendCommand(kSetShuffleMode, @{ @"kMRMediaRemoteOptionShuffleMode": @([[line substringFromIndex:8] intValue]) });
+        scheduleModes(0.5); // Report what the player actually did.
+    } else if ([line hasPrefix:@"repeat "]) {
+        sendCommand(kSetRepeatMode, @{ @"kMRMediaRemoteOptionRepeatMode": @([[line substringFromIndex:7] intValue]) });
+        scheduleModes(0.5);
     }
 }
 
@@ -159,6 +208,11 @@ void boot_NowPlayingHelper(void *interpreter, void *cv) {
     clientParentBundleID = (ClientStringFn)dlsym(mr, "MRNowPlayingClientGetParentAppBundleIdentifier");
     sendCommand = (SendCommandFn)dlsym(mr, "MRMediaRemoteSendCommand");
     setElapsed = (SetElapsedFn)dlsym(mr, "MRMediaRemoteSetElapsedTime");
+    getLocalOrigin = (GetLocalOriginFn)dlsym(mr, "MRMediaRemoteGetLocalOrigin");
+    getCommands = (GetCommandsFn)dlsym(mr, "MRMediaRemoteGetSupportedCommandsForOrigin");
+    commandNumber = (CommandNumberFn)dlsym(mr, "MRMediaRemoteCommandInfoGetCommand");
+    commandEnabled = (CommandEnabledFn)dlsym(mr, "MRMediaRemoteCommandInfoGetEnabled");
+    copyCommandValue = (CopyCommandValueFn)dlsym(mr, "MRMediaRemoteCommandInfoCopyValueForKey");
     RegisterFn registerForNotifications = (RegisterFn)dlsym(mr, "MRMediaRemoteRegisterForNowPlayingNotifications");
     if (!getInfo || !getIsPlaying || !sendCommand || !registerForNotifications) exit(1);
 
@@ -175,12 +229,27 @@ void boot_NowPlayingHelper(void *interpreter, void *cv) {
                                                     usingBlock:^(NSNotification *note) { scheduleEmit(0.05); }];
     }
 
+    const char *modeNames[] = {
+        "kMRMediaRemoteSupportedCommandsDidChangeNotification",
+        "kMRMediaRemotePlayerSupportedCommandsDidChangeNotification",
+        // The name macOS 27 really posts; it differs from the constant above.
+        "_MRMediaRemotePlayerSupportedCommandsDidChangeNotification",
+        "kMRMediaRemoteNowPlayingApplicationDidChangeNotification",
+    };
+    for (int i = 0; i < 4; i++) {
+        [NSNotificationCenter.defaultCenter addObserverForName:notificationName(mr, modeNames[i])
+                                                        object:nil
+                                                         queue:nil
+                                                    usingBlock:^(NSNotification *note) { scheduleModes(0.1); }];
+    }
+
     inputBuffer = [NSMutableData data];
     dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(input, ^{ readInput(); });
     dispatch_resume(input);
 
     emitNow();
+    emitModes();
     CFRunLoopRun();
     exit(0);
 }

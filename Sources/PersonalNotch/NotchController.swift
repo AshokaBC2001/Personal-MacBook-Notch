@@ -37,6 +37,8 @@ final class NotchViewModel: ObservableObject {
     /// Width each side of the notch gains while the live activity shows.
     static let activitySideWidth: CGFloat = 34
 
+    @Published var theme = AppTheme.saved
+
     let expandedWidth: CGFloat = 980
     var expandedHeight: CGFloat { 177 }
 
@@ -56,6 +58,10 @@ final class NotchViewModel: ObservableObject {
 final class TriggerView: NSView {
     var onDragEnter: () -> Void = {}
     var onDrop: ([URL]) -> Void = { _ in }
+    var onClick: () -> Void = {}
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onClick() }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -129,6 +135,7 @@ final class NotchController {
     private let nowPlaying: NowPlayingService
     private let shelf: ShelfStore
     private let keepAwake: KeepAwake
+    private let screenshots: ScreenshotWatcher
     private var subscriptions: Set<AnyCancellable> = []
     /// Runs only while a drag is in progress (drags suppress hover events).
     private var dragWatch: Timer?
@@ -143,16 +150,23 @@ final class NotchController {
     private let panelTracker = HoverTracker()
     private var panelTrackingArea: NSTrackingArea?
     private var collapseWork: DispatchWorkItem?
+    private var openWork: DispatchWorkItem?
+
+    /// How long the pointer must rest on the notch before the panel opens, so
+    /// sweeping across the menu bar doesn't trigger it. Clicking opens at once.
+    private let hoverDelay: TimeInterval = 0.1
 
     /// Extra room around the expanded panel so its shadow isn't clipped.
     private let shadowMargin: CGFloat = 40
 
     init(clipboard: ClipboardStore, nowPlaying: NowPlayingService, shelf: ShelfStore,
-         calendar: CalendarService, notes: NotesStore, launcher: LauncherStore, keepAwake: KeepAwake) {
+         calendar: CalendarService, notes: NotesStore, launcher: LauncherStore, keepAwake: KeepAwake,
+         screenshots: ScreenshotWatcher) {
         self.clipboard = clipboard
         self.nowPlaying = nowPlaying
         self.shelf = shelf
         self.keepAwake = keepAwake
+        self.screenshots = screenshots
 
         let host = FirstMouseHostingView(rootView: NotchView(
             viewModel: viewModel, clipboard: clipboard, nowPlaying: nowPlaying, shelf: shelf, calendar: calendar,
@@ -169,11 +183,17 @@ final class NotchController {
         triggerView.onDrop = { [weak self] urls in
             MainActor.assumeIsolated { self?.shelf.add(urls) }
         }
+        triggerView.onClick = { [weak self] in
+            MainActor.assumeIsolated { self?.setExpanded(true) }
+        }
         trigger.contentView = triggerView
         trigger.ignoresMouseEvents = false
 
         triggerTracker.onEnter = { [weak self] in
-            MainActor.assumeIsolated { self?.setExpanded(true) }
+            MainActor.assumeIsolated { self?.scheduleOpen() }
+        }
+        triggerTracker.onExit = { [weak self] in
+            MainActor.assumeIsolated { self?.cancelOpen() }
         }
         panelTracker.onEnter = { [weak self] in
             MainActor.assumeIsolated { self?.cancelCollapse() }
@@ -216,6 +236,36 @@ final class NotchController {
             object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.layout() }
+        }
+
+        // Clicking into another app while typing a note ends typing, so the
+        // panel can't get stuck open.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.endTyping() }
+        }
+
+        // Menus (gear and right-click) swallow hover events: hold the panel
+        // open while one is up, then check where the pointer ended up.
+        NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isMenuOpen = true
+                self?.cancelCollapse()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            // After the chosen item's action has run.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.isMenuOpen = false
+                    self?.collapseIfPointerLeft()
+                }
+            }
         }
     }
 
@@ -308,12 +358,16 @@ final class NotchController {
             panel.orderOut(nil)
             panel.orderFrontRegardless()
         }
-        if viewModel.isExpanded {
-            if expandedScreenZone.contains(NSEvent.mouseLocation) {
-                resetPanelTracking()
-            } else {
-                setExpanded(false)
-            }
+        collapseIfPointerLeft()
+    }
+
+    /// Re-syncs with the pointer after something that suppressed hover events.
+    private func collapseIfPointerLeft() {
+        guard viewModel.isExpanded, !viewModel.isTyping, !isMenuOpen else { return }
+        if expandedScreenZone.contains(NSEvent.mouseLocation) {
+            resetPanelTracking()
+        } else {
+            setExpanded(false)
         }
     }
 
@@ -322,7 +376,7 @@ final class NotchController {
     private var isMenuOpen = false
 
     /// Pause / clear clipboard history and quit. Shown from the notch so the
-    /// app needs no menu bar icon. Keeps the panel open while the menu is up.
+    /// app needs no menu bar icon.
     private func showAppMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -333,22 +387,40 @@ final class NotchController {
             [weak self] in self?.clipboard.clearAll(includingPinned: true)
         })
         menu.addItem(.separator())
+        let themes = NSMenu()
+        for theme in AppTheme.allCases {
+            let item = MenuAction(theme.title) { [weak self] in self?.setTheme(theme) }
+            item.state = viewModel.theme == theme ? .on : .off
+            themes.addItem(item)
+        }
+        let themeItem = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
+        themeItem.submenu = themes
+        menu.addItem(themeItem)
+        menu.addItem(.separator())
+        let toShelf = MenuAction("Add New Screenshots to Shelf") { [weak self] in
+            self?.screenshots.isEnabled.toggle()
+        }
+        toShelf.state = screenshots.isEnabled ? .on : .off
+        menu.addItem(toShelf)
+        if screenshots.isEnabled && screenshots.isDenied {
+            menu.addItem(MenuAction("Allow Access to the Screenshots Folder…") { [weak self] in
+                self?.screenshots.openPrivacySettings()
+            })
+        }
+        menu.addItem(.separator())
         let loginItem = MenuAction("Open at Login") { LoginItem.setEnabled(!LoginItem.isEnabled) }
         loginItem.state = LoginItem.isEnabled ? .on : .off
         menu.addItem(loginItem)
         menu.addItem(.separator())
         menu.addItem(MenuAction("Quit Personal Notch") { NSApp.terminate(nil) })
 
-        isMenuOpen = true
-        cancelCollapse()
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) // Returns when the menu closes.
-        isMenuOpen = false
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
 
-        if expandedScreenZone.contains(NSEvent.mouseLocation) {
-            resetPanelTracking()
-        } else {
-            setExpanded(false)
-        }
+    private func setTheme(_ theme: AppTheme) {
+        guard viewModel.theme != theme else { return }
+        AppTheme.saved = theme
+        withAnimation(.smooth(duration: 0.3)) { viewModel.theme = theme }
     }
 
     // MARK: - Drag and drop
@@ -427,6 +499,27 @@ final class NotchController {
         panelTrackingArea = area
     }
 
+    private func scheduleOpen() {
+        if viewModel.isExpanded { cancelCollapse(); return }
+        guard openWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.openWork = nil
+                // Slack because the pointer can sit exactly on the screen's top edge.
+                guard self.trigger.frame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation) else { return }
+                self.setExpanded(true)
+            }
+        }
+        openWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + hoverDelay, execute: work)
+    }
+
+    private func cancelOpen() {
+        openWork?.cancel()
+        openWork = nil
+    }
+
     private func cancelCollapse() {
         collapseWork?.cancel()
         collapseWork = nil
@@ -442,6 +535,7 @@ final class NotchController {
     }
 
     private func setExpanded(_ expanded: Bool) {
+        cancelOpen()
         cancelCollapse()
         guard viewModel.isExpanded != expanded else { return }
         if !expanded && viewModel.isTyping {
@@ -463,6 +557,7 @@ final class NotchController {
         }
 
         if expanded {
+            screenshots.retryIfDenied()
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
 

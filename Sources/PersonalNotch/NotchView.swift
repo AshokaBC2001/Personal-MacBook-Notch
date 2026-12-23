@@ -16,10 +16,13 @@ struct NotchShape: Shape {
         }
     }
 
+    static let closedRadii: (top: CGFloat, bottom: CGFloat) = (6, 11)
+    static let openRadii: (top: CGFloat, bottom: CGFloat) = (24, 44)
+
     /// How far a continuous corner reaches along each edge, relative to its radius.
-    private static let smoothing: CGFloat = 1.3
+    static let smoothing: CGFloat = 1.3
     /// Where the curve's handles sit, as a fraction of that reach (from the corner).
-    private static let handle: CGFloat = 0.33
+    static let handle: CGFloat = 0.33
 
     func path(in rect: CGRect) -> Path {
         let t = min(topRadius, rect.width / 4, rect.height / 2)
@@ -62,6 +65,41 @@ struct NotchShape: Shape {
     }
 }
 
+/// A rounded rectangle with the panel's own corner curve, so an outline placed
+/// inside the panel runs parallel to the panel's edge.
+struct PanelInsetShape: InsettableShape {
+    /// The open panel's 44 pt corners, seen from 14 pt inside.
+    var radius: CGFloat = 32
+    var inset: CGFloat = 0
+
+    func inset(by amount: CGFloat) -> PanelInsetShape {
+        PanelInsetShape(radius: radius, inset: inset + amount)
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: inset, dy: inset)
+        let k = max(min((radius - inset) * NotchShape.smoothing, r.width / 2, r.height / 2), 0)
+        let h = k * NotchShape.handle
+
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX + k, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX - k, y: r.minY))
+        p.addCurve(to: CGPoint(x: r.maxX, y: r.minY + k),
+                   control1: CGPoint(x: r.maxX - h, y: r.minY), control2: CGPoint(x: r.maxX, y: r.minY + h))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - k))
+        p.addCurve(to: CGPoint(x: r.maxX - k, y: r.maxY),
+                   control1: CGPoint(x: r.maxX, y: r.maxY - h), control2: CGPoint(x: r.maxX - h, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.minX + k, y: r.maxY))
+        p.addCurve(to: CGPoint(x: r.minX, y: r.maxY - k),
+                   control1: CGPoint(x: r.minX + h, y: r.maxY), control2: CGPoint(x: r.minX, y: r.maxY - h))
+        p.addLine(to: CGPoint(x: r.minX, y: r.minY + k))
+        p.addCurve(to: CGPoint(x: r.minX + k, y: r.minY),
+                   control1: CGPoint(x: r.minX, y: r.minY + h), control2: CGPoint(x: r.minX + h, y: r.minY))
+        p.closeSubpath()
+        return p
+    }
+}
+
 struct NotchView: View {
     @ObservedObject var viewModel: NotchViewModel
     @ObservedObject var clipboard: ClipboardStore
@@ -73,14 +111,20 @@ struct NotchView: View {
     @ObservedObject var keepAwake: KeepAwake
 
     private var expanded: Bool { viewModel.isExpanded }
-    private var topRadius: CGFloat { expanded ? 24 : 6 }
-    private var bottomRadius: CGFloat { expanded ? 44 : 11 }
+    private var isGlass: Bool { viewModel.theme == .glass }
+    private var topRadius: CGFloat { (expanded ? NotchShape.openRadii : NotchShape.closedRadii).top }
+    private var bottomRadius: CGFloat { (expanded ? NotchShape.openRadii : NotchShape.closedRadii).bottom }
 
     private var size: CGSize {
         if expanded {
             return CGSize(width: viewModel.expandedWidth, height: viewModel.expandedHeight)
         }
-        let wings = viewModel.showsLiveActivity ? NotchViewModel.activitySideWidth * 2 : 0
+        return closedSize
+    }
+
+    private var closedSize: CGSize {
+        let topRadius = NotchShape.closedRadii.top
+        let wings = viewModel.showsLiveActivity && !expanded ? NotchViewModel.activitySideWidth * 2 : 0
         return CGSize(width: viewModel.notchSize.width + wings + topRadius * 2, height: viewModel.notchSize.height)
     }
 
@@ -95,6 +139,8 @@ struct NotchView: View {
                     ExpandedContent(viewModel: viewModel, clipboard: clipboard, nowPlaying: nowPlaying, shelf: shelf,
                                     calendar: calendar, notes: notes, launcher: launcher, keepAwake: keepAwake)
                         .padding(.horizontal, topRadius)
+                        // Lifts text off bright backdrops.
+                        .shadow(color: .black.opacity(isGlass ? 0.3 : 0), radius: isGlass ? 2.5 : 0, y: isGlass ? 0.5 : 0)
                         .transition(
                             .asymmetric(
                                 insertion: .opacity
@@ -103,9 +149,18 @@ struct NotchView: View {
                                 removal: .opacity.animation(.easeOut(duration: 0.12))
                             )
                         )
-                } else if viewModel.showsLiveActivity {
+                }
+            }
+            .frame(width: size.width, height: size.height, alignment: .top)
+            // The glass keeps its open corners while it moves, so its content does too.
+            .clipShape(isGlass ? NotchShape(topRadius: NotchShape.openRadii.top,
+                                            bottomRadius: NotchShape.openRadii.bottom) : shape)
+
+            ZStack(alignment: .top) {
+                if !expanded && viewModel.showsLiveActivity {
                     LiveActivityView(nowPlaying: nowPlaying, notchSize: viewModel.notchSize,
                                      showsMusic: viewModel.musicActive, keepAwake: keepAwake.isOn)
+                        .environment(\.theme, .black) // Always on the black notch.
                         .padding(.horizontal, topRadius)
                         .transition(.opacity.animation(.easeInOut(duration: 0.2)))
                 }
@@ -114,16 +169,32 @@ struct NotchView: View {
             .clipShape(shape)
         }
         .frame(width: size.width, height: size.height, alignment: .top)
-        .shadow(color: .black.opacity(expanded ? 0.4 : 0), radius: expanded ? 20 : 0, y: expanded ? 8 : 0)
+        // Glass brings its own shadow.
+        .shadow(color: .black.opacity(expanded && !isGlass ? 0.4 : 0), radius: expanded && !isGlass ? 20 : 0,
+                y: expanded && !isGlass ? 8 : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, .dark)
+        .environment(\.theme, viewModel.theme)
     }
 
-    /// Solid black, open or closed, so the panel reads as one piece with the
-    /// hardware notch.
+    /// Black: one solid shape, so the panel reads as one piece with the notch.
+    /// Glass: the notch itself stays black, and glass grows out from behind it.
+    @ViewBuilder
     private func background(_ shape: NotchShape) -> some View {
-        shape.fill(.black)
-            .frame(width: size.width, height: size.height)
+        if isGlass {
+            ZStack(alignment: .top) {
+                if expanded {
+                    GlassPanel()
+                        .transition(GrowFromNotch(notch: closedSize, panel: size))
+                }
+                NotchShape(topRadius: NotchShape.closedRadii.top, bottomRadius: NotchShape.closedRadii.bottom)
+                    .fill(.black)
+                    .frame(width: closedSize.width, height: closedSize.height)
+            }
+        } else {
+            shape.fill(.black)
+                .frame(width: size.width, height: size.height)
+        }
     }
 }
 
@@ -165,7 +236,7 @@ struct ExpandedContent: View {
                         viewModel.dragStarted()
                     }
                 case .clipboard:
-                    ClipboardPanel(store: clipboard)
+                    ClipboardPanel(store: clipboard) { viewModel.dragStarted() }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -254,7 +325,7 @@ struct TabButton: View {
         Button(action: action) {
             Image(systemName: tab.symbol)
                 .font(.system(size: tab == .home ? 15 : 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(isSelected ? 1 : (isHovering ? 0.8 : 0.45)))
+                .foregroundStyle(.ink(isSelected ? 1 : (isHovering ? 0.8 : 0.45)))
                 .frame(width: 28, height: 24)
                 .contentShape(Rectangle())
                 .animation(.easeOut(duration: 0.15), value: isSelected)
@@ -279,7 +350,7 @@ struct BarIconButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: weight))
-                .foregroundStyle(.white.opacity(isHovering ? 1 : 0.85))
+                .foregroundStyle(.ink(isHovering ? 1 : 0.85))
                 .frame(width: 26, height: 26)
                 .background(Circle().fill(.white.opacity(isHovering ? 0.12 : 0)))
                 .contentShape(Circle())

@@ -3,6 +3,8 @@ import SwiftUI
 /// Clipboard history as a horizontal row of cards (newest first).
 struct ClipboardPanel: View {
     @ObservedObject var store: ClipboardStore
+    /// Called when copied text starts being dragged out.
+    let onDragOut: () -> Void
 
     var body: some View {
         if store.items.isEmpty {
@@ -11,13 +13,14 @@ struct ClipboardPanel: View {
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 8) {
                     ForEach(store.displayItems) { item in
-                        ClipboardCard(item: item, store: store)
+                        ClipboardCard(item: item, store: store, onDragOut: onDragOut)
                             .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
                 }
                 .animation(.smooth(duration: 0.25), value: store.displayItems.map(\.id))
             }
             .scrollIndicators(.never)
+            .fadesOverflow(.horizontal)
         }
     }
 
@@ -25,10 +28,10 @@ struct ClipboardPanel: View {
         VStack(spacing: 8) {
             Image(systemName: "clipboard")
                 .font(.system(size: 22, weight: .light))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.faint)
             Text("Nothing copied in the last 30 min")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.dim)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -37,6 +40,7 @@ struct ClipboardPanel: View {
 struct ClipboardCard: View {
     let item: ClipboardItem
     @ObservedObject var store: ClipboardStore
+    let onDragOut: () -> Void
 
     @ViewState private var isHovering = false
     @ViewState private var didCopy = false
@@ -88,7 +92,19 @@ struct ClipboardCard: View {
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.15)) { isHovering = hovering }
         }
-        .help(String(item.text.prefix(1_000)))
+        .onDrag {
+            onDragOut()
+            return NSItemProvider(object: item.text as NSString)
+        } preview: {
+            Text(item.preview)
+                .font(.system(size: 12))
+                .foregroundStyle(.white)
+                .lineLimit(3)
+                .padding(10)
+                .frame(maxWidth: 200, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(white: 0.15)))
+        }
+        .help(String(item.text.prefix(1_000)) + "\n\nDrag into any app to insert this text")
     }
 
     private func meta(now: Date) -> some View {
@@ -97,7 +113,7 @@ struct ClipboardCard: View {
             Text(Self.relative(age))
                 .font(.system(size: 10))
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.dim)
             if !item.isPinned {
                 ExpiryBar(fraction: 1 - age / ClipboardStore.lifetime)
             }
@@ -166,7 +182,7 @@ struct IconButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: size * 0.42, weight: .semibold))
-                .foregroundStyle(isHovering ? .primary : .secondary)
+                .foregroundStyle(isHovering ? .bright : .dim)
                 .frame(width: size, height: size)
                 .background(Circle().fill(.white.opacity(isHovering ? 0.14 : 0)))
                 .contentShape(Circle())
@@ -188,7 +204,7 @@ struct HeaderButton: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(isHovering ? .primary : .secondary)
+                .foregroundStyle(isHovering ? .bright : .dim)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
                 .background(Capsule().fill(.white.opacity(isHovering ? 0.14 : 0.07)))
@@ -197,4 +213,36 @@ struct HeaderButton: View {
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
     }
+}
+
+/// Fades the trailing edge of a scroll view while there is more to scroll to.
+private struct OverflowFade: ViewModifier {
+    let axis: Axis
+    @ViewState private var hasMore = false
+
+    func body(content: Content) -> some View {
+        let vertical = axis == .vertical
+        content
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                vertical
+                    ? geometry.contentSize.height - geometry.visibleRect.maxY > 4
+                    : geometry.contentSize.width - geometry.visibleRect.maxX > 4
+            } action: { _, more in
+                hasMore = more
+            }
+            .mask {
+                let layout = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+                layout {
+                    Rectangle()
+                    LinearGradient(colors: [.black, .black.opacity(hasMore ? 0 : 1)],
+                                   startPoint: vertical ? .top : .leading,
+                                   endPoint: vertical ? .bottom : .trailing)
+                        .frame(width: vertical ? nil : 36, height: vertical ? 10 : nil)
+                }
+            }
+    }
+}
+
+extension View {
+    func fadesOverflow(_ axis: Axis) -> some View { modifier(OverflowFade(axis: axis)) }
 }

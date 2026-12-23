@@ -20,6 +20,7 @@ struct LauncherWidget: View {
             .padding(.top, 2)
         }
         .scrollIndicators(.never)
+        .fadesOverflow(.vertical)
     }
 }
 
@@ -72,7 +73,7 @@ struct AddTile: View {
                 .overlay(
                     Image(systemName: "plus")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(.ink(0.8))
                 )
         }
         .buttonStyle(.plain)
@@ -88,7 +89,6 @@ struct NotesWidget: View {
     @ObservedObject var store: NotesStore
     @ObservedObject var viewModel: NotchViewModel
 
-    @ViewState private var draft = ""
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
@@ -97,9 +97,9 @@ struct NotesWidget: View {
                 .padding(.top, 4)
 
             if store.notes.isEmpty {
-                Text("Jot down anything - it stays here until you tick it off.")
+                Text("Jot down anything - it stays here until you delete it.")
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(.ink(0.45))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
@@ -112,6 +112,7 @@ struct NotesWidget: View {
                         .animation(.smooth(duration: 0.25), value: store.displayNotes.map(\.id))
                     }
                     .scrollIndicators(.never)
+                    .fadesOverflow(.vertical)
                 }
             }
         }
@@ -119,10 +120,7 @@ struct NotesWidget: View {
             if !focused, viewModel.isTyping { viewModel.endTyping() }
         }
         .onChange(of: viewModel.isTyping) { _, typing in
-            if !typing {
-                fieldFocused = false
-                draft = ""
-            }
+            if !typing { fieldFocused = false }
         }
     }
 
@@ -130,14 +128,14 @@ struct NotesWidget: View {
     @ViewBuilder
     private var input: some View {
         if viewModel.isTyping {
-            TextField("What's on your mind?", text: $draft)
+            TextField("What's on your mind?", text: $store.draft)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
                 .focused($fieldFocused)
                 .onSubmit {
-                    store.add(draft)
-                    draft = ""
+                    store.add(store.draft)
+                    store.draft = ""
                     fieldFocused = true // Ready for the next note.
                 }
                 .onExitCommand { viewModel.endTyping() }
@@ -149,13 +147,14 @@ struct NotesWidget: View {
                 viewModel.beginTyping()
             } label: {
                 HStack(spacing: 6) {
-                    Text("What's on your mind?")
+                    Text(store.draft.isEmpty ? "What's on your mind?" : store.draft)
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                        .foregroundStyle(.ink(0.85))
                     Spacer(minLength: 0)
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.4))
+                        .foregroundStyle(.ink(0.4))
                 }
                 .contentShape(Rectangle())
             }
@@ -177,13 +176,13 @@ struct NoteRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(note.text)
                     .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(note.isDone ? 0.45 : 1))
+                    .foregroundStyle(.ink(note.isDone ? 0.45 : 1))
                     .strikethrough(note.isDone, color: .white.opacity(0.45))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(Self.age(now.timeIntervalSince(note.createdAt)))
                     .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(.ink(0.45))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -197,7 +196,7 @@ struct NoteRow: View {
             } label: {
                 Image(systemName: note.isDone ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(.white.opacity(note.isDone ? 0.9 : 0.6))
+                    .foregroundStyle(.ink(note.isDone ? 0.9 : 0.6))
                     .contentTransition(.symbolEffect(.replace))
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
@@ -208,7 +207,9 @@ struct NoteRow: View {
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.15)) { isHovering = hovering }
         }
+        .help(note.text)
         .contextMenu {
+            Button("Copy") { store.copy(note) }
             Button(note.isDone ? "Mark as Not Done" : "Mark as Done") { store.toggleDone(note) }
             Button("Delete") { store.delete(note) }
             if store.hasDone {

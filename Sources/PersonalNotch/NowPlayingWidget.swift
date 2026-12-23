@@ -5,7 +5,7 @@ struct NowPlayingWidget: View {
     @ObservedObject var service: NowPlayingService
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(alignment: .top, spacing: 14) {
             artwork
 
             VStack(alignment: .leading, spacing: 0) {
@@ -13,11 +13,13 @@ struct NowPlayingWidget: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .help(service.title)
                 Text(subtitle)
                     .font(.system(size: 14))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(.ink(0.55))
                     .lineLimit(1)
                     .padding(.top, 3)
+                    .help(service.hasTrack ? subtitle : "")
 
                 Spacer(minLength: 8)
 
@@ -32,13 +34,13 @@ struct NowPlayingWidget: View {
     }
 
     private var subtitle: String {
-        guard service.hasTrack else { return "Play something in Music, Spotify or a browser" }
+        guard service.hasTrack else { return "Play a song or video" }
         return service.artist.isEmpty ? service.album : service.artist
     }
 
     private var artwork: some View {
         ZStack(alignment: .bottomTrailing) {
-            ArtworkView(image: service.artwork, size: 120, radius: 20)
+            ArtworkView(image: service.artwork, size: 125, radius: 32)
                 .scaleEffect(service.isPlaying || !service.hasTrack ? 1 : 0.94)
                 .animation(.spring(response: 0.4, dampingFraction: 0.7), value: service.isPlaying)
 
@@ -50,49 +52,124 @@ struct NowPlayingWidget: View {
                     .offset(x: 5, y: 5)
             }
         }
+        .padding(.bottom, -4) // 14 pt from the panel's edge below, as at the side.
         .contentShape(Rectangle())
         .onTapGesture { service.openSourceApp() }
         .help(service.sourceIcon == nil ? "" : "Open player")
     }
 
     private var controls: some View {
-        HStack(spacing: 0) {
-            MediaButton(symbol: "backward.fill", size: 17, label: "Previous") { service.previous() }
+        // Shuffle and repeat appear only when the player offers them.
+        let hasModes = service.hasTrack && (service.isShuffling != nil || service.repeatMode != nil)
+        let skipSize: CGFloat = hasModes ? 15 : 17
+
+        return HStack(spacing: 0) {
+            if hasModes {
+                shuffleButton
+                Spacer(minLength: 0)
+            }
+            MediaButton(symbol: "backward.fill", size: skipSize, label: "Previous") { service.previous() }
             Spacer(minLength: 0)
-            MediaButton(symbol: service.isPlaying ? "pause.fill" : "play.fill", size: 26,
+            MediaButton(symbol: service.isPlaying ? "pause.fill" : "play.fill", size: hasModes ? 24 : 26,
                         label: service.isPlaying ? "Pause" : "Play") { service.togglePlayPause() }
             Spacer(minLength: 0)
-            MediaButton(symbol: "forward.fill", size: 17, label: "Next") { service.next() }
+            MediaButton(symbol: "forward.fill", size: skipSize, label: "Next") { service.next() }
+            if hasModes {
+                Spacer(minLength: 0)
+                repeatButton
+            }
         }
+        .frame(height: 36) // The same with and without shuffle and repeat.
         .disabled(!service.hasTrack)
         .opacity(service.hasTrack ? 1 : 0.4)
     }
+
+    @ViewBuilder
+    private var shuffleButton: some View {
+        if let isOn = service.isShuffling {
+            ModeButton(symbol: "shuffle", isOn: isOn, label: isOn ? "Shuffle is on" : "Shuffle is off") {
+                service.toggleShuffle()
+            }
+        } else {
+            Color.clear.frame(width: ModeButton.size, height: ModeButton.size)
+        }
+    }
+
+    @ViewBuilder
+    private var repeatButton: some View {
+        if let mode = service.repeatMode {
+            ModeButton(symbol: mode == .one ? "repeat.1" : "repeat", isOn: mode != .off,
+                       label: mode == .off ? "Repeat is off" : (mode == .one ? "Repeating this song" : "Repeating all")) {
+                service.cycleRepeat()
+            }
+        } else {
+            Color.clear.frame(width: ModeButton.size, height: ModeButton.size)
+        }
+    }
 }
 
-/// Rounded artwork with a placeholder when none is available.
+/// Shuffle / repeat: bright with a small dot while on, dimmed while off.
+struct ModeButton: View {
+    static let size: CGFloat = 22
+
+    let symbol: String
+    let isOn: Bool
+    let label: String
+    let action: () -> Void
+
+    @Environment(\.theme) private var theme
+    @ViewState private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                // Dims the view, not the colour: the repeat symbol ignores a
+                // translucent colour and would look on when it's off.
+                .opacity(isOn ? 1 : (isHovering ? 0.75 : (theme == .glass ? 0.6 : 0.45)))
+                .frame(width: Self.size, height: Self.size)
+                .background(Circle().fill(.white.opacity(isHovering ? 0.12 : 0)))
+                .overlay(alignment: .bottom) {
+                    Circle().fill(.white).frame(width: 3, height: 3).offset(y: 2).opacity(isOn ? 1 : 0)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle())
+        .animation(.easeOut(duration: 0.15), value: isOn)
+        .onHover { isHovering = $0 }
+        .accessibilityLabel(label)
+        .help(label)
+    }
+}
+
+/// Artwork with the panel's corner curve, or a placeholder when there is none.
 struct ArtworkView: View {
     let image: NSImage?
     let size: CGFloat
     let radius: CGFloat
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let shape = PanelInsetShape(radius: radius)
         Group {
             if let image {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
+                    .frame(width: size, height: size)
+                    .clipShape(shape)
             } else {
+                // Not clipped: the shape is already its own background, and
+                // clipping it here trims the edges of the note symbol.
                 ZStack {
                     shape.fill(.white.opacity(0.08))
                     Image(systemName: "music.note")
-                        .font(.system(size: size * 0.36, weight: .medium))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: size * 0.345, weight: .medium))
+                        .foregroundStyle(.faint)
                 }
             }
         }
         .frame(width: size, height: size)
-        .clipShape(shape)
     }
 }
 
@@ -143,7 +220,7 @@ struct ProgressScrubber: View {
                 }
                 .font(.system(size: 12, weight: .medium))
                 .monospacedDigit()
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(.ink(0.85))
             }
             .onHover { isHovering = $0 }
             .allowsHitTesting(duration > 0)
@@ -219,6 +296,7 @@ final class WaveformBarsView: NSView {
             let bar = CALayer()
             bar.cornerRadius = 1.25
             bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            bar.transform = CATransform3DMakeScale(1, 0.3, 1) // At rest.
             layer?.addSublayer(bar)
             bars.append(bar)
         }
@@ -245,6 +323,7 @@ final class WaveformBarsView: NSView {
         bars.forEach { $0.backgroundColor = color.cgColor }
         CATransaction.commit()
 
+        let animating = animating && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard animating != self.animating else { return }
         self.animating = animating
         for (i, bar) in bars.enumerated() {
@@ -256,6 +335,8 @@ final class WaveformBarsView: NSView {
                 pulse.autoreverses = true
                 pulse.repeatCount = .infinity
                 pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                // Smooth enough for tiny bars, and far less redrawing than 120 fps.
+                pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
                 pulse.beginTime = CACurrentMediaTime() - Double(i) * 0.17
                 bar.add(pulse, forKey: "pulse")
             } else {

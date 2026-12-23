@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 struct QuickNote: Identifiable, Codable, Equatable {
     var id = UUID()
@@ -11,6 +11,9 @@ struct QuickNote: Identifiable, Codable, Equatable {
 @MainActor
 final class NotesStore: ObservableObject {
     @Published private(set) var notes: [QuickNote] = []
+
+    /// Text typed but not saved yet. Survives the panel closing.
+    @Published var draft = ""
 
     private let defaultsKey = "notes.items"
     private static let maxNotes = 100
@@ -33,7 +36,10 @@ final class NotesStore: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         notes.insert(QuickNote(text: trimmed), at: 0)
-        if notes.count > Self.maxNotes { notes.removeLast(notes.count - Self.maxNotes) }
+        // Over the limit, let go of the oldest finished note before any open one.
+        while notes.count > Self.maxNotes {
+            notes.remove(at: notes.lastIndex(where: \.isDone) ?? notes.count - 1)
+        }
         save()
     }
 
@@ -46,6 +52,11 @@ final class NotesStore: ObservableObject {
     func delete(_ note: QuickNote) {
         notes.removeAll { $0.id == note.id }
         save()
+    }
+
+    func copy(_ note: QuickNote) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(note.text, forType: .string)
     }
 
     func clearDone() {

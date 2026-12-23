@@ -88,6 +88,11 @@ final class CalendarService: ObservableObject {
         }
     }
 
+    /// Notices access granted or removed in System Settings since last time.
+    func refreshAccess() {
+        if access != Self.currentAccess() { reload() }
+    }
+
     // MARK: - Loading
 
     func select(_ day: Date) {
@@ -96,9 +101,8 @@ final class CalendarService: ObservableObject {
     }
 
     private func dayChanged() {
-        let wasToday = selectedDay == today
         today = Calendar.current.startOfDay(for: .now)
-        if wasToday { selectedDay = today }
+        selectedDay = today
         reload()
     }
 
@@ -165,7 +169,7 @@ final class CalendarService: ObservableObject {
     // MARK: - Meeting links
 
     private static let meetingPattern = try! NSRegularExpression(
-        pattern: #"https://[\w.-]*(zoom\.us/(j|my|w)/|meet\.google\.com/|teams\.microsoft\.com/l/meetup-join/|teams\.live\.com/meet/|webex\.com/)[^\s<>"')]*"#,
+        pattern: #"https://([\w-]+\.)*(zoom\.us/(j|my|w)/|meet\.google\.com/|teams\.microsoft\.com/(l/meetup-join|meet)/|teams\.live\.com/meet/|webex\.com/)[^\s<>"')]*"#,
         options: .caseInsensitive
     )
 

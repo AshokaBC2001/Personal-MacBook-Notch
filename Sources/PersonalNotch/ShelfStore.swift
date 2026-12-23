@@ -3,7 +3,11 @@ import QuickLookThumbnailing
 
 struct ShelfItem: Identifiable, Equatable {
     let id = UUID()
-    let url: URL
+    var url: URL
+    /// Finds the file again after it is moved or renamed.
+    var bookmark: Data?
+    /// Added by itself when a screenshot was taken, not dropped by you.
+    var isAutomatic = false
     var name: String { url.lastPathComponent }
 }
 
@@ -14,16 +18,38 @@ final class ShelfStore: ObservableObject {
     @Published private(set) var items: [ShelfItem] = []
     @Published private(set) var thumbnails: [URL: NSImage] = [:]
 
-    private let defaultsKey = "shelf.paths"
+    private let defaultsKey = "shelf.bookmarks"
+    private let automaticKey = "shelf.automatic" // Matches the bookmarks by position.
+    private let oldDefaultsKey = "shelf.paths" // Used up to version 0.1.
+    /// Only the latest screenshots stay, so they don't pile up on the shelf.
+    static let maxScreenshots = 10
     private static let thumbnailSize = CGSize(width: 48, height: 48)
 
     init() {
-        let paths = UserDefaults.standard.stringArray(forKey: defaultsKey) ?? []
-        items = paths
-            .map { URL(fileURLWithPath: $0) }
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-            .map { ShelfItem(url: $0) }
-        items.forEach { makeThumbnail(for: $0.url) }
+        if let bookmarks = UserDefaults.standard.array(forKey: defaultsKey) as? [Data] {
+            var automatic = UserDefaults.standard.array(forKey: automaticKey) as? [Bool] ?? []
+            automatic += Array(repeating: false, count: max(bookmarks.count - automatic.count, 0))
+            items = zip(bookmarks, automatic).compactMap { data, isAutomatic in
+                Self.resolve(data).map { ShelfItem(url: $0, bookmark: data, isAutomatic: isAutomatic) }
+            }
+        } else if let paths = UserDefaults.standard.stringArray(forKey: oldDefaultsKey) {
+            items = paths
+                .map { URL(fileURLWithPath: $0) }
+                .filter { FileManager.default.fileExists(atPath: $0.path) }
+                .map { ShelfItem(url: $0, bookmark: try? $0.bookmarkData()) }
+            save()
+        }
+    }
+
+    /// Where a bookmarked file is now; nil if it was deleted or is in the Trash.
+    private static func resolve(_ bookmark: Data) -> URL? {
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
+                                 relativeTo: nil, bookmarkDataIsStale: &stale),
+              FileManager.default.fileExists(atPath: url.path),
+              !url.pathComponents.contains(where: { $0 == ".Trash" || $0 == ".Trashes" })
+        else { return nil }
+        return url.standardizedFileURL
     }
 
     // MARK: - Editing
@@ -33,11 +59,23 @@ final class ShelfStore: ObservableObject {
         for url in urls where url.isFileURL {
             let file = url.standardizedFileURL
             guard !items.contains(where: { $0.url == file }) else { continue }
-            items.append(ShelfItem(url: file))
-            makeThumbnail(for: file)
+            items.append(ShelfItem(url: file, bookmark: try? file.bookmarkData()))
             changed = true
         }
         if changed { save() }
+    }
+
+    /// Puts a new screenshot at the front of the shelf.
+    func addScreenshot(_ url: URL) {
+        let file = url.standardizedFileURL
+        guard !items.contains(where: { $0.url == file }) else { return }
+        items.insert(ShelfItem(url: file, bookmark: try? file.bookmarkData(), isAutomatic: true), at: 0)
+        // Takes older screenshots off the shelf; their files stay where they are.
+        for old in items.filter(\.isAutomatic).dropFirst(Self.maxScreenshots) {
+            items.removeAll { $0.id == old.id }
+            thumbnails[old.url] = nil
+        }
+        save()
     }
 
     func remove(_ item: ShelfItem) {
@@ -52,17 +90,33 @@ final class ShelfStore: ObservableObject {
         save()
     }
 
-    /// Drops entries whose file was moved or deleted since it was shelved.
-    func pruneMissing() {
-        let missing = items.filter { !FileManager.default.fileExists(atPath: $0.url.path) }
-        guard !missing.isEmpty else { return }
-        missing.forEach { thumbnails[$0.url] = nil }
-        items.removeAll { item in missing.contains(where: { $0.id == item.id }) }
+    /// True only when the file is certainly not there. Any other problem, such
+    /// as macOS withholding folder access, must not empty the shelf.
+    private static func isGone(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
+    }
+
+    /// Follows files that were moved or renamed since they were shelved, and
+    /// drops the ones that were deleted.
+    func refreshLocations() {
+        let updated: [ShelfItem] = items.compactMap { item in
+            if !Self.isGone(item.url) { return item }
+            guard let url = item.bookmark.flatMap(Self.resolve) else { return nil }
+            var moved = item
+            moved.url = url
+            return moved
+        }
+        guard updated != items else { return }
+        items = updated
+        thumbnails = thumbnails.filter { url, _ in updated.contains { $0.url == url } }
         save()
     }
 
     private func save() {
-        UserDefaults.standard.set(items.map(\.url.path), forKey: defaultsKey)
+        let saved = items.filter { $0.bookmark != nil }
+        UserDefaults.standard.set(saved.compactMap(\.bookmark), forKey: defaultsKey)
+        UserDefaults.standard.set(saved.map(\.isAutomatic), forKey: automaticKey)
     }
 
     // MARK: - Actions
@@ -93,8 +147,9 @@ final class ShelfStore: ObservableObject {
     }
 
     /// One small Quick Look preview per file (images, PDFs, videos…);
-    /// other files fall back to their Finder icon.
-    private func makeThumbnail(for url: URL) {
+    /// other files fall back to their Finder icon. Made when first shown.
+    func loadThumbnail(for url: URL) {
+        guard thumbnails[url] == nil else { return }
         let request = QLThumbnailGenerator.Request(
             fileAt: url, size: Self.thumbnailSize, scale: 2, representationTypes: .thumbnail
         )

@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let notes = NotesStore()
     private let launcher = LauncherStore()
     private let keepAwake = KeepAwake()
+    private let screenshots = ScreenshotWatcher()
     private var notch: NotchController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -17,9 +18,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         calendar.start()
         let controller = NotchController(clipboard: clipboard, nowPlaying: nowPlaying, shelf: shelf,
                                          calendar: calendar, notes: notes, launcher: launcher,
-                                         keepAwake: keepAwake)
+                                         keepAwake: keepAwake, screenshots: screenshots)
         controller.start()
         notch = controller
+        screenshots.onScreenshot = { [weak self] url in self?.shelf.addScreenshot(url) }
+        screenshots.onFolderChange = { [weak self] in self?.shelf.refreshLocations() }
+        screenshots.start()
         LoginItem.enableOnFirstInstall()
     }
 }
